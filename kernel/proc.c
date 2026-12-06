@@ -449,6 +449,7 @@ scheduler(void)
         // Switch to chosen process.  It is the process's job
         // to release its lock and then reacquire it
         // before jumping back to us.
+        p->qticks = 0;   // fresh quantum every time it is scheduled
         p->state = RUNNING;
         c->proc = p;
         swtch(&c->context, &p->context);
@@ -736,4 +737,25 @@ kgetprocs(uint64 buf, int max)
     n++;
   }
   return n;
+}
+// Called from the timer interrupt (usertrap/kerneltrap) on the CPU that
+// is running a process. Counts the ticks of the current quantum and
+// yields the CPU when the quantum (QUANTUM_RR ticks) is over.
+void
+sched_tick(void)
+{
+  struct proc *p = myproc();
+  int expired;
+
+  if (p == 0)       // interrupt arrived inside the scheduler loop
+    return;
+
+  acquire(&p->lock);
+  p->qticks++;
+  printk("pid=%d ran=%d\n", p->pid, p->qticks);   // DEBUG: remove later
+  expired = (p->qticks >= QUANTUM_RR);
+  release(&p->lock);
+
+  if (expired)
+    yield();
 }

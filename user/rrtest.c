@@ -14,11 +14,13 @@ main(void)
       int start = uptime();
       while (uptime() - start < 30)   // busy loop for ~30 ticks
         ;
-      printf("child %d (pid %d) done\n", i, getpid());
-      exit(0);
+      exit(i);                        // report which child this was
     }
   }
-  for (int i = 0; i < 3; i++)
-    wait(0);
+  for (int i = 0; i < 3; i++) {
+    int st;
+    int pid = wait(&st);
+    printf("child %d (pid %d) done\n", st, pid);
+  }
   exit(0);
 }

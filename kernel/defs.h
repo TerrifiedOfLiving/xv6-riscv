@@ -105,6 +105,8 @@ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
 int             kgetprocs(uint64, int);
 void            sched_tick(void);
+void            age_procs(void);
+int             ksetsjf(int, int, int);
 
 // swtch.S
 void            swtch(struct context*, struct context*);

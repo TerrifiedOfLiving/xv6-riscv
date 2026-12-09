@@ -12,7 +12,7 @@ static char *states[] = {
 int
 main(void)
 {
-  struct pinfo list[NPROC];
+  static struct pinfo list[NPROC];
   int n = getprocs(list, NPROC);
 
   if (n < 0) {
@@ -20,15 +20,16 @@ main(void)
     exit(1);
   }
   
-  printf("PID\tPPID\tSTATE\t   SIZE\tNAME\n");
+  printf("PID\tPPID\tSTATE\t   SIZE\tQUEUE\tWAIT\tBURST\tCONF\tNAME\n");
   for (int i = 0; i < n; i++) {
     char *st = (list[i].state >= 0 && list[i].state < NSTATES)
                    ? states[list[i].state]
                    : "???";
     printf("%d\t%d\t%s", list[i].pid, list[i].ppid, st);
-    for (int k = strlen(st); k < 11; k++)   // pad state to 11 chars
+    for (int k = strlen(st); k < 11; k++)
       printf(" ");
-    printf("%d\t%s\n", (int)list[i].sz, list[i].name);
+    printf("%d\t%d\t%d\t%d\t%d\t%s\n", (int)list[i].sz, list[i].queue,
+           list[i].wait, list[i].burst, list[i].conf, list[i].name);
   }
   exit(0);
 }

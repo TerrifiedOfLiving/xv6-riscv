@@ -13,3 +13,4 @@
 #define MAXPATH     128               // maximum file path name
 #define USERSTACK   1                 // user stack pages
 #define QUANTUM_RR  5                 // round-robin time quantum, in timer ticks
+#define AGING_TICKS 800               // ticks a RUNNABLE process waits before moving up

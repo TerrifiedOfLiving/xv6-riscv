@@ -882,6 +882,10 @@ kgetprocs(uint64 buf, int max)
     info.ppid = p->parent ? p->parent->pid : 0; // init has no parent
     info.state = p->state;
     info.sz = p->sz;
+    info.queue = p->queue;
+    info.wait = p->wait;
+    info.burst = p->burst;
+    info.conf = p->conf;
     safestrcpy(info.name, p->name, sizeof(info.name));
     release(&p->lock);
     release(&wait_lock);
@@ -909,7 +913,6 @@ sched_tick(void)
 
   acquire(&p->lock);
   p->qticks++;
-  printk("pid=%d ran=%d\n", p->pid, p->qticks);   // DEBUG: remove later
   expired = (p->qticks >= QUANTUM_RR);
   #if defined(SCHEDULER_MLFQ)
   if (p->queue == 3)       // FCFS: the clock never preempts it
@@ -919,4 +922,49 @@ sched_tick(void)
 
   if (expired)
     yield();
+}
+
+#if defined(SCHEDULER_MLFQ)
+// Called once per clock tick from clockintr (CPU 0). The wait counter
+// only grows while the process is RUNNABLE; it is zeroed when the
+// process gets the CPU (in scheduler) or when it is promoted here.
+void
+age_procs(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue > 1) {
+      p->wait++;
+      if (p->wait >= AGING_TICKS) {
+        p->queue--;          // 3 -> 2, 2 -> 1
+        p->qenter = ticks;   // new arrival time (matters for FCFS)
+        p->wait = 0;
+      }
+    }
+    release(&p->lock);
+  }
+}
+#endif
+
+// set Time Burst and Confidence of process pid. 0 on success, -1 on error.
+int
+ksetsjf(int pid, int burst, int conf)
+{
+  struct proc *p;
+
+  if (burst <= 0 || conf < 0 || conf > 100)
+    return -1;
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->pid == pid) {
+      p->burst = burst;
+      p->conf = conf;
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
 }

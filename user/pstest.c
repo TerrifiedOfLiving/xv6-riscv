@@ -38,7 +38,7 @@ main(void)
   wait(0);               // wait for ps
 
     // max smaller than number of processes
-  struct pinfo list[64];
+  static struct pinfo list[64];
   printf("getprocs max=2  -> %d\n", getprocs(list, 2));
   // max larger than number of processes
   printf("getprocs max=64 -> %d\n", getprocs(list, 64));

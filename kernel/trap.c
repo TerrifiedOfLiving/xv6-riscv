@@ -171,6 +171,9 @@ clockintr()
     ticks++;
     wakeup(&ticks);
     release(&tickslock);
+    #if defined(SCHEDULER_MLFQ)
+      age_procs();
+    #endif
   }
 
   // ask for the next timer interrupt. this also clears

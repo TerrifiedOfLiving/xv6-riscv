@@ -108,4 +108,9 @@ struct proc {
   int wait;                    // Ticks spent RUNNABLE without running (aging)
   int burst;                   // SJF: suggested Time Burst
   int conf;                    // SJF: Confidence, 0..100
+    // CFS scheduler (p->lock must be held)
+  int nice;                    // -20..19, lower = more important
+  int weight;                  // derived from nice, 1024 for nice 0
+  uint64 vruntime;             // virtual runtime (scaled by CFS_SCALE)
+  int cfs_ran;                 // ticks used in the current time slice
 };

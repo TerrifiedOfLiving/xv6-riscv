@@ -51,3 +51,4 @@ void *malloc(uint);
 void free(void *);
 int getprocs(struct pinfo *, int);
 int setsjf(int, int, int);
+int setnice(int, int);

@@ -14,3 +14,6 @@
 #define USERSTACK   1                 // user stack pages
 #define QUANTUM_RR  5                 // round-robin time quantum, in timer ticks
 #define AGING_TICKS 800               // ticks a RUNNABLE process waits before moving up
+#define CFS_PERIOD    12              // L: scheduling period, in ticks
+#define CFS_MIN_GRAN  2               // minimum time slice, in ticks
+#define CFS_SCALE     1000            // fixed-point factor (no floats in the kernel)

@@ -107,6 +107,8 @@ int             kgetprocs(uint64, int);
 void            sched_tick(void);
 void            age_procs(void);
 int             ksetsjf(int, int, int);
+uint64          cfs_vmin(void);
+int             ksetnice(int, int);
 
 // swtch.S
 void            swtch(struct context*, struct context*);

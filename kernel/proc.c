@@ -33,6 +33,29 @@ static uint64 rand_state = 1;
 #endif
 struct spinlock wait_lock;
 
+
+// Smallest vruntime among RUNNABLE/RUNNING processes (0 if there are none).
+// Read without p->lock on purpose: it is only a heuristic lower bound,
+// and taking other processes' locks here could break the lock order
+// (wakeup() already holds one p->lock).
+uint64
+cfs_vmin(void)
+{
+  struct proc *p;
+  uint64 vm = 0;
+  int found = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    if (p->state == RUNNABLE || p->state == RUNNING) {
+      if (!found || p->vruntime < vm) {
+        vm = p->vruntime;
+        found = 1;
+      }
+    }
+  }
+  return vm;
+}
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -141,6 +164,10 @@ found:
   p->qticks = 0;
   p->burst = 2;            // default Time Burst
   p->conf = 50;            // default Confidence
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = 0;
+  p->cfs_ran = 0;
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -320,6 +347,9 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+#if defined(SCHEDULER_CFS)
+  np->vruntime = cfs_vmin();   // new process: max(0, vruntime_min)
+#endif
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -569,6 +599,58 @@ mlfq_pick(int *retry)
 
 #endif
 
+#if defined(SCHEDULER_CFS)
+
+// Sum of the weights of all RUNNABLE/RUNNING processes. Locks are taken
+// one at a time, so call it with no lock held.
+static uint64
+cfs_total_weight(void)
+{
+  struct proc *p;
+  uint64 total = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE || p->state == RUNNING)
+      total += p->weight;
+    release(&p->lock);
+  }
+  return total;
+}
+
+// RUNNABLE process with the smallest vruntime (lower pid on a tie).
+// Returns it with p->lock held, or 0 if nothing is runnable.
+static struct proc *
+cfs_pick(void)
+{
+  struct proc *p, *best;
+  uint64 best_vr = 0;
+  int best_pid = 0;
+
+  for (;;) {
+    best = 0;
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE &&
+          (best == 0 || p->vruntime < best_vr ||
+           (p->vruntime == best_vr && p->pid < best_pid))) {
+        best = p;
+        best_vr = p->vruntime;
+        best_pid = p->pid;
+      }
+      release(&p->lock);
+    }
+    if (best == 0)
+      return 0;
+    acquire(&best->lock);
+    if (best->state == RUNNABLE)   // another CPU may have taken it meanwhile
+      return best;
+    release(&best->lock);
+  }
+}
+
+#endif
+
 // Per-CPU process scheduler.
 // Each CPU calls scheduler() after setting itself up.
 // Scheduler never returns.
@@ -604,6 +686,21 @@ scheduler(void)
       c->proc = 0;
       release(&p->lock);
     } else if (!retry) {
+      asm volatile("wfi");
+    }
+#elif defined(SCHEDULER_CFS)
+    p = cfs_pick();
+    if (p) {
+      // p->lock is held, as in the other schedulers
+      p->state = RUNNING;
+      p->cfs_ran = 0;
+      c->proc = p;
+      swtch(&c->context, &p->context);
+
+      mycpu()->intena = 0;
+      c->proc = 0;
+      release(&p->lock);
+    } else {
       asm volatile("wfi");
     }
 #else
@@ -746,7 +843,18 @@ wakeup(void *chan)
       // If this waiting process has gotten so far as to actually
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
+
         p->state = RUNNABLE;
+
+
+        #if defined(SCHEDULER_CFS)
+        {
+          uint64 vm = cfs_vmin();
+          if (p->vruntime < vm)     // woken process: max(own, vruntime_min)
+            p->vruntime = vm;
+        }
+        #endif
+
       }
     }
     release(&p->lock);
@@ -857,6 +965,11 @@ procdump(void)
     else
       state = "???";
     printk("%d %s %s", p->pid, state, p->name);
+    
+    #if defined(SCHEDULER_CFS)
+      printk(" vruntime=%d nice=%d", (int)p->vruntime, p->nice);
+    #endif
+    
     printk("\n");
   }
 }
@@ -907,18 +1020,36 @@ sched_tick(void)
 {
   struct proc *p = myproc();
   int expired;
+#if defined(SCHEDULER_CFS)
+  uint64 total, slice;
+#endif
 
   if (p == 0)       // interrupt arrived inside the scheduler loop
     return;
 
+#if defined(SCHEDULER_CFS)
+  total = cfs_total_weight();
+  acquire(&p->lock);
+  // vruntime += dt * 1024 / weight, scaled by CFS_SCALE (dt = 1 tick)
+  p->vruntime += (uint64)CFS_SCALE * 1024 / p->weight;
+  p->cfs_ran++;
+  if (total < (uint64)p->weight)
+    total = p->weight;
+  slice = (uint64)CFS_PERIOD * p->weight / total;
+  if (slice < CFS_MIN_GRAN)
+    slice = CFS_MIN_GRAN;
+  expired = (p->cfs_ran >= slice);
+  release(&p->lock);
+#else
   acquire(&p->lock);
   p->qticks++;
   expired = (p->qticks >= QUANTUM_RR);
-  #if defined(SCHEDULER_MLFQ)
+#if defined(SCHEDULER_MLFQ)
   if (p->queue == 3)       // FCFS: the clock never preempts it
     expired = 0;
-  #endif
+#endif
   release(&p->lock);
+#endif
 
   if (expired)
     yield();
@@ -961,6 +1092,40 @@ ksetsjf(int pid, int burst, int conf)
     if (p->state != UNUSED && p->pid == pid) {
       p->burst = burst;
       p->conf = conf;
+      release(&p->lock);
+      return 0;
+    }
+    release(&p->lock);
+  }
+  return -1;
+}
+
+// Linux prio_to_weight[]; index = nice + 20 (nice in -20..19)
+static const int nice_weight[40] = {
+  88761, 71755, 56483, 46273, 36291,   // -20 .. -16
+  29154, 23254, 18705, 14949, 11916,   // -15 .. -11
+   9548,  7620,  6100,  4904,  3906,   // -10 .. -6
+   3121,  2501,  1991,  1586,  1277,   //  -5 .. -1
+   1024,   820,   655,   526,   423,   //   0 ..  4
+    335,   272,   215,   172,   137,   //   5 ..  9
+    110,    87,    70,    56,    45,   //  10 .. 14
+     36,    29,    23,    18,    15,   //  15 .. 19
+};
+
+// set nice (and the weight derived from it) of process pid.
+// 0 on success, -1 if pid or nice is invalid.
+int
+ksetnice(int pid, int nice)
+{
+  struct proc *p;
+
+  if (nice < -20 || nice > 19)
+    return -1;
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state != UNUSED && p->pid == pid) {
+      p->nice = nice;
+      p->weight = nice_weight[nice + 20];
       release(&p->lock);
       return 0;
     }

@@ -102,4 +102,10 @@ struct proc {
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
   int qticks;                  // Timer ticks used in the current quantum
+    // MLFQ scheduler (p->lock must be held)
+  int queue;                   // Queue: 1 (RR), 2 (SJF) or 3 (FCFS)
+  uint qenter;                 // Tick when it entered the current queue
+  int wait;                    // Ticks spent RUNNABLE without running (aging)
+  int burst;                   // SJF: suggested Time Burst
+  int conf;                    // SJF: Confidence, 0..100
 };

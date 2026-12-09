@@ -25,6 +25,12 @@ extern char trampoline[]; // trampoline.S
 // parents are not lost. helps obey the
 // memory model when using p->parent.
 // must be acquired before any p->lock.
+
+#if defined(SCHEDULER_MLFQ)
+// protects rand_state (LCG used by the approximate SJF queue)
+static struct spinlock rand_lock;
+static uint64 rand_state = 1;
+#endif
 struct spinlock wait_lock;
 
 // Allocate a page for each process's kernel stack.
@@ -52,6 +58,9 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  #if defined(SCHEDULER_MLFQ)
+    initlock(&rand_lock, "rand");
+  #endif
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
@@ -125,6 +134,13 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+
+  p->queue = 3;            // new processes start in queue 3 (FCFS)
+  p->qenter = ticks;
+  p->wait = 0;
+  p->qticks = 0;
+  p->burst = 2;            // default Time Burst
+  p->conf = 50;            // default Confidence
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -226,6 +242,8 @@ userinit(void)
 
   p->cwd = namei("/");
 
+  p->queue = 1;            // init starts in queue 1
+
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -289,6 +307,9 @@ kfork(void)
   np->cwd = idup(p->cwd);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
+
+  if (p == initproc)       // the shell is forked by init: queue 1
+    np->queue = 1;
 
   pid = np->pid;
 
@@ -426,6 +447,131 @@ kwait(uint64 addr)
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
+#if defined(SCHEDULER_MLFQ)
+
+#define NQUEUE 3
+
+// proc[] index of the last process that ran from queue 1. Races between
+// CPUs can only change which process goes next, never break correctness.
+static int rr_last = -1;
+
+
+// Linear congruential generator: x(n+1) = (a * x(n) + c) mod m
+// with a = 1103515245, c = 12345, m = 2^31.
+// c is odd (coprime to m), and a-1 is divisible by 4 (the only prime
+// factor of m is 2), so by Hull-Dobell the period is the full m.
+// The low bits of a power-of-two LCG are weak, so we use bits 16..
+static int
+rand100(void)
+{
+  uint64 x;
+
+  acquire(&rand_lock);
+  rand_state = (1103515245UL * rand_state + 12345UL) & 0x7fffffff;
+  x = rand_state;
+  release(&rand_lock);
+  return (int)((x >> 16) % 100);
+}
+
+// Choose the next process to run. On success returns the process with
+// its p->lock held and state RUNNABLE. Returns 0 if nothing was chosen;
+// *retry is then 1 if the table changed under us (try again at once)
+// and 0 if nothing is runnable.
+static struct proc *
+mlfq_pick(int *retry)
+{
+  struct proc *p;
+  struct proc *cand[NPROC];
+  int burst[NPROC], conf[NPROC];
+  int n, minq = NQUEUE + 1;
+
+  *retry = 0;
+
+  // highest-priority queue that has a RUNNABLE process
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue < minq)
+      minq = p->queue;
+    release(&p->lock);
+  }
+  if (minq > NQUEUE)
+    return 0;
+
+  if (minq == 1) {
+    // Round Robin: continue after the last process that ran from queue 1
+    for (int k = 1; k <= NPROC; k++) {
+      int i = (rr_last + k) % NPROC;
+      p = &proc[i];
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->queue == 1) {
+        rr_last = i;
+        return p;
+      }
+      release(&p->lock);
+    }
+  } else if (minq == 2) {
+    // approximate SJF: look at the candidates from the smallest Time
+    // Burst up; each one is taken with probability conf/100, the last
+    // one is taken regardless.
+    n = 0;
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->queue == 2) {
+        cand[n] = p;
+        burst[n] = p->burst;
+        conf[n] = p->conf;
+        n++;
+      }
+      release(&p->lock);
+    }
+    while (n > 0) {
+      int m = 0;
+      for (int k = 1; k < n; k++)
+        if (burst[k] < burst[m])
+          m = k;
+      if (n == 1 || rand100() <= conf[m]) {
+        p = cand[m];
+        acquire(&p->lock);
+        if (p->state == RUNNABLE && p->queue == 2)
+          return p;
+        release(&p->lock);
+        break;
+      }
+      cand[m] = cand[n - 1];     // drop m and look at the next one
+      burst[m] = burst[n - 1];
+      conf[m] = conf[n - 1];
+      n--;
+    }
+  } else {
+    // FCFS: the process that entered queue 3 first
+    struct proc *best = 0;
+    uint best_t = 0;
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+      if (p->state == RUNNABLE && p->queue == 3 &&
+          (best == 0 || p->qenter < best_t)) {
+        best = p;
+        best_t = p->qenter;
+      }
+      release(&p->lock);
+    }
+    if (best) {
+      acquire(&best->lock);
+      if (best->state == RUNNABLE && best->queue == 3)
+        return best;
+      release(&best->lock);
+    }
+  }
+
+  *retry = 1;
+  return 0;
+}
+
+#endif
+
+// Per-CPU process scheduler.
+// Each CPU calls scheduler() after setting itself up.
+// Scheduler never returns.
 void
 scheduler(void)
 {
@@ -442,35 +588,46 @@ scheduler(void)
     intr_on();
     intr_off();
 
+#if defined(SCHEDULER_MLFQ)
+    int retry;
+
+    p = mlfq_pick(&retry);
+    if (p) {
+      // p->lock is held, as in the original scheduler loop
+      p->state = RUNNING;
+      p->qticks = 0;
+      p->wait = 0;
+      c->proc = p;
+      swtch(&c->context, &p->context);
+
+      mycpu()->intena = 0;
+      c->proc = 0;
+      release(&p->lock);
+    } else if (!retry) {
+      asm volatile("wfi");
+    }
+#else
     int found = 0;
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
       if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->qticks = 0;   // fresh quantum every time it is scheduled
+        p->qticks = 0;
         p->state = RUNNING;
         c->proc = p;
         swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
         mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
       }
       release(&p->lock);
     }
     if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
       asm volatile("wfi");
     }
+#endif
   }
 }
-
 // Switch to scheduler.  Must hold only p->lock
 // and have changed proc->state. Saves and restores
 // intena because intena is a property of this
@@ -754,6 +911,10 @@ sched_tick(void)
   p->qticks++;
   printk("pid=%d ran=%d\n", p->pid, p->qticks);   // DEBUG: remove later
   expired = (p->qticks >= QUANTUM_RR);
+  #if defined(SCHEDULER_MLFQ)
+  if (p->queue == 3)       // FCFS: the clock never preempts it
+    expired = 0;
+  #endif
   release(&p->lock);
 
   if (expired)
